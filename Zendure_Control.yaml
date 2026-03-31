@@ -1,0 +1,478 @@
+# ==============================================================================
+# ZENDURE SOLARFLOW & ANKER SMART METER - OPTIMIZED EDITION
+# Erstellt am: 18.02.2026 13:12
+# Standort: Untereisesheim
+# IP: 192.168.0.133
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. KONFIGURATION (HELFER)
+# ------------------------------------------------------------------------------
+input_boolean:
+  zendure_auto_mode:
+    name: "Zendure Automatik Aktiv"
+    icon: mdi:robot
+    initial: true
+    
+  zendure_ac_charging_active:
+    name: "Zendure: AC-Notladung läuft"
+    icon: mdi:ev-plug-type2
+    initial: false
+
+input_number:
+  zendure_min_soc:
+    name: "Min. Akku-Stand (Entladestopp)"
+    icon: mdi:battery-low
+    min: 5
+    max: 90
+    step: 1
+    initial: 10
+    unit_of_measurement: "%"
+    mode: slider
+
+  zendure_ac_start_soc:
+    name: "AC-Ladung Start (Notfall)"
+    icon: mdi:battery-alert
+    min: 1
+    max: 60
+    step: 1
+    initial: 5
+    unit_of_measurement: "%"
+    mode: slider
+    
+  zendure_ac_charge_power:
+    name: "AC-Ladeleistung (Watt)"
+    icon: mdi:flash
+    min: 100
+    max: 1200
+    step: 50
+    initial: 400
+    unit_of_measurement: "W"
+    mode: slider
+
+  zendure_max_soc:
+    name: "Max. Akku-Stand (Pass-Through Start)"
+    icon: mdi:battery-high
+    min: 20
+    max: 100
+    step: 1
+    initial: 95
+    unit_of_measurement: "%"
+    mode: slider
+
+  zendure_manual_output:
+    name: "Manuelle Leistung (wenn Automatik aus)"
+    icon: mdi:hand-back-right
+    min: 0
+    max: 800
+    step: 10
+    mode: slider
+    unit_of_measurement: "W"
+
+  # WICHTIG: Min auf -2 setzen für Reset-Logik
+  zendure_last_sent_limit:
+    name: "System: Letzter gesendeter Wert"
+    min: -2
+    max: 1200
+    step: 1
+    mode: box
+    
+  zendure_conf_max_output:
+    name: "Zendure: Max. Einspeisung"
+    min: 0
+    max: 800
+    initial: 800
+    unit_of_measurement: "W"
+    
+  zendure_conf_grid_bias:
+    name: "Zendure: Netz-Puffer (Bias)"
+    min: -50
+    max: 50
+    initial: 10
+    unit_of_measurement: "W"
+    mode: box
+
+# ------------------------------------------------------------------------------
+# 2. REST-API: Kommunikation (GETRENNT & OPTIMIERT)
+# ------------------------------------------------------------------------------
+rest_command:
+  # Befehl 1: Entladeleistung setzen (Ladung deaktivieren)
+  zendure_set_output:
+    url: "http://192.168.0.133/properties/write"
+    method: POST
+    headers:
+      Content-Type: application/json
+    payload: >
+      {
+        "properties": { 
+          "outputLimit": {{ limit | int }},
+          "acChargeLimit": 0,
+          "chargeMaxLimit": 0
+        },
+        "sn": "{{ state_attr('sensor.solarflow_status_raw', 'sn') }}"
+      }
+
+  # Befehl 2: AC-Ladung erzwingen (Entladung deaktivieren)
+  # sendet sowohl acChargeLimit als auch chargeMaxLimit für max. Kompatibilität
+  zendure_start_ac_charge:
+    url: "http://192.168.0.133/properties/write"
+    method: POST
+    headers:
+      Content-Type: application/json
+    payload: >
+      {
+        "properties": { 
+          "outputLimit": 0,
+          "acChargeLimit": {{ limit | int }},
+          "chargeMaxLimit": {{ limit | int }}
+        },
+        "sn": "{{ state_attr('sensor.solarflow_status_raw', 'sn') }}"
+      }
+
+# ------------------------------------------------------------------------------
+# 3. SENSOREN (Optimiert)
+# ------------------------------------------------------------------------------
+sensor:
+  - platform: rest
+    name: "SolarFlow Status Raw"
+    resource: "http://192.168.0.133/properties/report"
+    method: GET
+    scan_interval: 10 # Leicht erhöht für schnellere Reaktion
+    timeout: 30
+    json_attributes:
+      - sn
+      - properties
+    value_template: >
+      {{ 'OK' if value_json is defined else 'Error' }}
+
+  # --- RIEMANN INTEGRAL SENSOREN (Unverändert übernommen) ---
+  - platform: integration
+    source: sensor.solarflow_solar_input_power
+    name: "SolarFlow Solarertrag Gesamt"
+    unique_id: solarflow_energy_solar_yield
+    unit_prefix: k
+    round: 3
+    method: left
+
+  - platform: integration
+    source: sensor.solarflow_battery_charge_power
+    name: "SolarFlow Batterie Ladung Gesamt"
+    unique_id: solarflow_energy_battery_charge
+    unit_prefix: k
+    round: 3
+    method: left
+
+  - platform: integration
+    source: sensor.solarflow_battery_discharge_power
+    name: "SolarFlow Batterie Entladung Gesamt"
+    unique_id: solarflow_energy_battery_discharge
+    unit_prefix: k
+    round: 3
+    method: left
+    
+  - platform: integration
+    source: sensor.solarflow_house_input_power
+    name: "SolarFlow Einspeisung Haus Gesamt"
+    unique_id: solarflow_energy_house_input
+    unit_prefix: k
+    round: 3
+    method: left
+
+template:
+  - sensor:
+      # --- BASIS WERTE (Mit Availability Checks) ---
+      - name: "SolarFlow Output Limit"
+        unique_id: solarflow_output_limit_local
+        unit_of_measurement: "W"
+        device_class: power
+        state: >
+          {% set p = state_attr('sensor.solarflow_status_raw','properties') %}
+          {{ p.get('outputLimit', 0) | int if p is mapping else 0 }}
+        availability: "{{ state_attr('sensor.solarflow_status_raw','properties') is mapping }}"
+       
+      - name: "SolarFlow Battery Level"
+        unique_id: solarflow_battery_level_local
+        unit_of_measurement: "%"
+        device_class: battery
+        state: >
+          {% set p = state_attr('sensor.solarflow_status_raw','properties') %}
+          {{ p.get('electricLevel', 0) | int if p is mapping else 0 }}
+        availability: "{{ state_attr('sensor.solarflow_status_raw','properties') is mapping }}"
+
+      # --- LEISTUNGSWERTE (WATT) ---
+      - name: "SolarFlow Solar Input Power"
+        unique_id: solarflow_solar_input_power
+        unit_of_measurement: "W"
+        device_class: power
+        state: >
+          {% set p = state_attr('sensor.solarflow_status_raw','properties') %}
+          {{ [p.get('solarInputPower', 0) | int, 0] | max if p is mapping else 0 }}
+        availability: "{{ state_attr('sensor.solarflow_status_raw','properties') is mapping }}"
+
+      - name: "SolarFlow Battery Charge Power"
+        unique_id: solarflow_battery_charge_power
+        unit_of_measurement: "W"
+        device_class: power
+        state: >
+          {% set p = state_attr('sensor.solarflow_status_raw','properties') %}
+          {{ [p.get('outputPackPower', 0) | int, 0] | max if p is mapping else 0 }}
+
+      - name: "SolarFlow Battery Discharge Power"
+        unique_id: solarflow_battery_discharge_power
+        unit_of_measurement: "W"
+        device_class: power
+        state: >
+          {% set p = state_attr('sensor.solarflow_status_raw','properties') %}
+          {{ [p.get('packInputPower', 0) | int, 0] | max if p is mapping else 0 }}
+
+      - name: "SolarFlow House Input Power"
+        unique_id: solarflow_house_input_power
+        unit_of_measurement: "W"
+        device_class: power
+        state: >
+          {% set p = state_attr('sensor.solarflow_status_raw','properties') %}
+          {{ [p.get('outputHomePower', 0) | int, 0] | max if p is mapping else 0 }}
+      
+    # --- ERWEITERTE DIAGNOSE SENSOREN ---
+
+      # Einzelne PV-Eingänge (MPPT Überwachung)
+      - name: "SolarFlow PV1 Power"
+        unique_id: solarflow_pv1_power
+        unit_of_measurement: "W"
+        device_class: power
+        state: "{{ state_attr('sensor.solarflow_status_raw','properties').get('solarPower1', 0) | int }}"
+
+      - name: "SolarFlow PV4 Power"
+        unique_id: solarflow_pv4_power
+        unit_of_measurement: "W"
+        device_class: power
+        state: "{{ state_attr('sensor.solarflow_status_raw','properties').get('solarPower4', 0) | int }}"
+        
+      # ... (pv3 und pv4 analog, falls angeschlossen) ...
+
+      # Temperatur des Hubs (Umrechnung von Kelvin*10 in Celsius)
+      - name: "SolarFlow Device Temperature"
+        unique_id: solarflow_device_temperature
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: >
+          {% set temp = state_attr('sensor.solarflow_status_raw','properties').get('hyperTmp', 0) | float %}
+          {{ ((temp / 10) - 273.15) | round(1) }}
+
+      # Batterie Spannung (Umrechnung mV in V)
+      - name: "SolarFlow Battery Voltage"
+        unique_id: solarflow_battery_voltage
+        unit_of_measurement: "V"
+        device_class: voltage
+        state: >
+          {{ (state_attr('sensor.solarflow_status_raw','properties').get('BatVolt', 0) | float / 100) | round(2) }}
+
+      # WLAN Signalstärke
+      - name: "SolarFlow Wifi RSSI"
+        unique_id: solarflow_wifi_rssi
+        unit_of_measurement: "dBm"
+        device_class: signal_strength
+        state: "{{ state_attr('sensor.solarflow_status_raw','properties').get('rssi', 0) | int }}"
+
+# ------------------------------------------------------------------------------
+# 4. AUTOMATION: LOGIK MANAGER (AC Ladung Trigger)
+# ------------------------------------------------------------------------------
+automation:
+  - alias: "Zendure: AC-Notladung Trigger (Winter)"
+    id: "zendure_ac_charging_trigger_manager"
+    mode: restart
+    trigger:
+      # Start Ladung
+      - platform: numeric_state
+        entity_id: sensor.solarflow_battery_level
+        below: input_number.zendure_ac_start_soc
+        id: "start"
+      # Stopp Ladung
+      - platform: numeric_state
+        entity_id: sensor.solarflow_battery_level
+        above: input_number.zendure_min_soc
+        id: "stop"
+    action:
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: "start"
+              - condition: state
+                entity_id: input_boolean.zendure_ac_charging_active
+                state: "off"
+            sequence:
+              - service: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.zendure_ac_charging_active
+              # Sofortige Ausführung erzwingen
+              - service: automation.trigger
+                target:
+                  entity_id: automation.zendure_control_loop_main
+
+          - conditions:
+              - condition: trigger
+                id: "stop"
+              - condition: state
+                entity_id: input_boolean.zendure_ac_charging_active
+                state: "on"
+            sequence:
+              - service: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.zendure_ac_charging_active
+              # Reset erzwingen
+              - service: automation.trigger
+                target:
+                  entity_id: automation.zendure_control_loop_main
+
+
+# ------------------------------------------------------------------------------
+# 5. AUTOMATION: DER REGEL-LOOP (Herzstück)
+# ------------------------------------------------------------------------------
+  - alias: "Zendure: Control Loop (Main)"
+    id: "zendure_control_loop_main"
+    mode: restart
+    trigger:
+      # Alle 10 Sekunden prüfen (Ruhiger als State-Trigger)
+      - platform: time_pattern
+        seconds: "/10"
+      # Sofort reagieren, wenn Modus umschaltet
+      - platform: state
+        entity_id: input_boolean.zendure_ac_charging_active
+    condition:
+      - condition: state
+        entity_id: input_boolean.zendure_auto_mode
+        state: "on"
+    action:
+      - variables:
+          # --- INPUTS ---
+          # Hier den korrekten Sensor deines Smartmeters eintragen!
+          # Annahme: Positiv = Netzbezug (Import), Negativ = Einspeisung (Export)
+          current_grid: "{{ states('sensor.gesamtenergie') | float(0) }}"
+          
+          # Speicher abrufen (Letzter gesendeter Wert ist stabiler als API-Wert)
+          last_sent: "{{ states('input_number.zendure_last_sent_limit') | float(0) }}"
+          
+          # Konfiguration
+          max_out: "{{ states('input_number.zendure_conf_max_output') | int(800) }}"
+          bias: "{{ states('input_number.zendure_conf_grid_bias') | int(10) }}"
+          
+          battery_level: "{{ states('sensor.solarflow_battery_level') | float(0) }}"
+          min_soc: "{{ states('input_number.zendure_min_soc') | float(10) }}"
+          max_soc: "{{ states('input_number.zendure_max_soc') | float(95) }}"
+          
+          # Solar Power für Pass-Through
+          solar_input: "{{ states('sensor.solarflow_solar_input_power') | int(0) }}"
+          
+          ac_active: "{{ states('input_boolean.zendure_ac_charging_active') == 'on' }}"
+          ac_power: "{{ states('input_number.zendure_ac_charge_power') | int(400) }}"
+          
+          # Sicherheits-Checks
+          sn_avail: "{{ state_attr('sensor.solarflow_status_raw','sn') is not none }}"
+
+      - choose:
+          # --- PRIORITÄT 1: AC NOTLADUNG AKTIV ---
+          - conditions: "{{ ac_active }}"
+            sequence:
+              - service: rest_command.zendure_start_ac_charge
+                data:
+                  limit: "{{ ac_power }}"
+              # Speicher auf -2 setzen, damit beim Ende der Ladung die Berechnung neu startet
+              - service: input_number.set_value
+                target:
+                  entity_id: input_number.zendure_last_sent_limit
+                data:
+                  value: -2
+
+          # --- PRIORITÄT 2: BATTERIE IST VOLL (Max SoC) -> PASS-THROUGH ---
+          # Wenn Solar da ist, alles einspeisen.
+          - conditions: 
+              - "{{ battery_level >= max_soc }}"
+              - "{{ sn_avail }}"
+            sequence:
+              # Ziel: Alles was reinkommt, soll raus. 
+              # Wir nehmen Solar Input + kleiner Puffer (20W), aber max 800W.
+              # Mindestens aber den aktuellen Hausverbrauch decken.
+              - variables:
+                  pass_through_target: "{{ [solar_input + 50, max_out] | min }}"
+                  # Verhindern, dass wir bei 0 Solar die Batterie leeren, wenn sie voll ist.
+                  # Daher: Minimum aus Hausbedarf und 800W, wenn Solar klein ist?
+                  # Dein Wunsch: 'Einfach alles was von der Solaranlage kommt ins Netz'
+                  final_target: >
+                    {% if solar_input > 20 %}
+                      {{ pass_through_target | int }}
+                    {% else %}
+                      0
+                    {% endif %}
+              
+              - if:
+                  - condition: template
+                    value_template: "{{ (last_sent - final_target) | abs > 10 }}"
+                then:
+                  - service: rest_command.zendure_set_output
+                    data:
+                      limit: "{{ final_target }}"
+                  - service: input_number.set_value
+                    target:
+                      entity_id: input_number.zendure_last_sent_limit
+                    data:
+                      value: "{{ final_target }}"
+
+          # --- PRIORITÄT 3: BATTERIE LEER (Min SoC) ---
+          - conditions: 
+              - "{{ battery_level <= min_soc }}"
+              - "{{ sn_avail }}"
+            sequence:
+              - service: rest_command.zendure_set_output
+                data:
+                  limit: 0
+              - service: input_number.set_value
+                target:
+                  entity_id: input_number.zendure_last_sent_limit
+                data:
+                  value: 0
+
+          # --- PRIORITÄT 4: REGELBETRIEB (Nulleinspeisung) ---
+          - conditions: 
+              - "{{ sn_avail }}"
+            sequence:
+              - variables:
+                  # Berechnung: Alter Wert + Netzbezug - Puffer
+                  calc_val: "{{ last_sent + current_grid - bias }}"
+                  # Begrenzung auf 0 bis Max Output
+                  target_val: "{{ [[calc_val | int, 0] | max, max_out] | min }}"
+              
+              # Nur senden, wenn Änderung größer als Hysterese (10W)
+              # ODER wenn last_sent negativ ist (Reset Indikator)
+              - if:
+                  - condition: template
+                    value_template: "{{ (target_val - last_sent) | abs > 10 or last_sent < 0 }}"
+                then:
+                  - service: rest_command.zendure_set_output
+                    data:
+                      limit: "{{ target_val }}"
+                  - service: input_number.set_value
+                    target:
+                      entity_id: input_number.zendure_last_sent_limit
+                    data:
+                      value: "{{ target_val }}"
+
+# ------------------------------------------------------------------------------
+# 6. AUTOMATION: MANUELLER MODUS
+# ------------------------------------------------------------------------------
+  - alias: "Zendure: Manuelle Steuerung"
+    id: "zendure_manual_control"
+    mode: restart
+    trigger:
+      - platform: state
+        entity_id: input_number.zendure_manual_output
+      - platform: state
+        entity_id: input_boolean.zendure_auto_mode
+        to: "off"
+    condition:
+      - condition: state
+        entity_id: input_boolean.zendure_auto_mode
+        state: "off"
+    action:
+      - service: rest_command.zendure_set_output
+        data:
+          limit: "{{ states('input_number.zendure_manual_output') | int }}"
